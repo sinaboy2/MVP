@@ -1,0 +1,251 @@
+<!doctype html><html lang="km"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>បំពេញ SKU ស្វ័យប្រវត្តិ</title>
+<style>
+body{font-family:"Khmer OS Battambang","Noto Sans Khmer",Arial,sans-serif;max-width:860px;margin:24px auto;padding:0 14px;color:#222}
+h1{font-size:22px}.box{border:1px solid #ccc;border-radius:8px;padding:12px;margin:12px 0}
+label{display:block;font-weight:bold;margin-bottom:6px}textarea{width:100%;height:110px;font-size:16px;box-sizing:border-box}
+input,button,select{font-size:16px}button{padding:8px 16px;margin-top:8px;cursor:pointer}button:disabled{opacity:.4}
+table{border-collapse:collapse;width:100%;font-size:14px}td,th{border:1px solid #ddd;padding:5px;text-align:left}
+tr.warn{background:#fff3cd}tr.bad{background:#f8d7da}#msg{margin:8px 0;font-weight:bold}#msg.bad{color:#b00020}
+.wrap{overflow-x:auto}small{color:#666}
+</style></head><body>
+<h1>បំពេញចំនួន SKU ស្វ័យប្រវត្តិ</h1>
+<div class="box"><label>១. ជ្រើសឯកសារ Excel</label><input type="file" id="file" accept=".xlsx"><br><small>ឯកសារដំណើរការក្នុងកុំព្យូទ័រអ្នក មិនត្រូវបានផ្ញើទៅណាទេ។</small></div>
+<div class="box"><label>២. ថ្ងៃ</label><input type="date" id="date"></div>
+<div class="box"><label>៣. វាយ SKU=ចំនួន (មួយបន្ទាត់ម្តង ឬច្រើនក្នុងបន្ទាត់តែមួយ)</label>
+<textarea id="entries" placeholder="F2055=10&#10;F3730=5"></textarea><button id="go">មើលជាមុន</button></div>
+<div id="msg"></div>
+<div id="res" hidden class="box"><div class="wrap"><table><thead><tr><th>SKU</th><th>ជួរ</th><th>ផលិតផល</th><th>តម្លៃចាស់</th><th>ករណីមានរួច</th><th>តម្លៃថ្មី</th></tr></thead><tbody id="tb"></tbody></table></div>
+<button id="save" disabled>៤. រក្សាទុក (Download ឯកសារថ្មី)</button></div>
+<script>
+const dec = new TextDecoder(), enc = new TextEncoder();
+const CELL_RE = /<c r="([A-Z]+)(\d+)"([^>]*?)(\/>|>([\s\S]*?)<\/c>)/g;
+const ROW_RE = /<row r="(\d+)"[^>]*?(?:\/>|>[\s\S]*?<\/row>)/g;
+const col2n = c => [...c].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
+const n2col = n => { let s = ""; while (n) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; };
+const norm = s => String(s).replace(/\s+/g, "").toUpperCase();
+const unesc = s => s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (m, e) =>
+  e[0] === "#" ? String.fromCodePoint(e[1] === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10))
+    : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" })[e]);
+const attrs = t => Object.fromEntries([...t.matchAll(/([\w:]+)="([^"]*)"/g)].map(m => [m[1], m[2]]));
+const fmt = x => x == null ? "" : (Number.isInteger(x) ? String(x) : String(+x.toFixed(10)));
+const cells = s => [...s.matchAll(CELL_RE)];
+
+async function pipe(u8, S, fmtName) {
+  const st = new Blob([u8]).stream().pipeThrough(new S(fmtName));
+  return new Uint8Array(await new Response(st).arrayBuffer());
+}
+const inflate = u8 => pipe(u8, DecompressionStream, "deflate-raw");
+const deflate = u8 => pipe(u8, CompressionStream, "deflate-raw");
+const CRC = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = u => { let c = 0xFFFFFFFF; for (let i = 0; i < u.length; i++) c = CRC[(c ^ u[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+
+function readZip(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf);
+  let p = u8.length - 22;
+  while (p >= 0 && dv.getUint32(p, true) !== 0x06054b50) p--;
+  if (p < 0) throw new Error("Not a valid .xlsx file");
+  const n = dv.getUint16(p + 10, true), cdOff = dv.getUint32(p + 16, true);
+  const entries = []; let q = cdOff;
+  for (let i = 0; i < n; i++) {
+    const nl = dv.getUint16(q + 28, true), el = dv.getUint16(q + 30, true), cl = dv.getUint16(q + 32, true);
+    entries.push({ q, len: 46 + nl + el + cl, method: dv.getUint16(q + 10, true), csize: dv.getUint32(q + 20, true),
+      lo: dv.getUint32(q + 42, true), name: dec.decode(u8.subarray(q + 46, q + 46 + nl)) });
+    q += 46 + nl + el + cl;
+  }
+  return { u8, dv, entries, cdOff, eocd: p };
+}
+async function getEntry(z, name) {
+  const e = z.entries.find(x => x.name === name);
+  if (!e) throw new Error("Missing part: " + name);
+  const s = e.lo + 30 + z.dv.getUint16(e.lo + 26, true) + z.dv.getUint16(e.lo + 28, true);
+  const d = z.u8.subarray(s, s + e.csize);
+  return e.method === 0 ? d : inflate(d);
+}
+async function writeZip(z, name, bytes) {
+  const comp = await deflate(bytes), out = [], offs = []; let pos = 0;
+  const order = [...z.entries].sort((a, b) => a.lo - b.lo);
+  const endOf = new Map(order.map((e, i) => [e, i + 1 < order.length ? order[i + 1].lo : z.cdOff]));
+  for (const e of z.entries) {
+    offs.push(pos);
+    let chunk;
+    if (e.name === name) {
+      const hl = 30 + z.dv.getUint16(e.lo + 26, true) + z.dv.getUint16(e.lo + 28, true);
+      const h = z.u8.slice(e.lo, e.lo + hl), dv = new DataView(h.buffer);
+      dv.setUint16(6, dv.getUint16(6, true) & ~8, true); dv.setUint16(8, 8, true);
+      dv.setUint32(14, crc32(bytes), true); dv.setUint32(18, comp.length, true); dv.setUint32(22, bytes.length, true);
+      chunk = [h, comp];
+    } else chunk = [z.u8.subarray(e.lo, endOf.get(e))];
+    for (const c of chunk) { out.push(c); pos += c.length; }
+  }
+  const cdStart = pos;
+  z.entries.forEach((e, i) => {
+    const c = z.u8.slice(e.q, e.q + e.len), dv = new DataView(c.buffer);
+    dv.setUint32(42, offs[i], true);
+    if (e.name === name) {
+      dv.setUint16(8, dv.getUint16(8, true) & ~8, true); dv.setUint16(10, 8, true);
+      dv.setUint32(16, crc32(bytes), true); dv.setUint32(20, comp.length, true); dv.setUint32(24, bytes.length, true);
+    }
+    out.push(c); pos += c.length;
+  });
+  const eo = z.u8.slice(z.eocd), edv = new DataView(eo.buffer);
+  edv.setUint32(12, pos - cdStart, true); edv.setUint32(16, cdStart, true);
+  out.push(eo);
+  return new Blob(out, { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+
+async function openBook(buf) {
+  const z = readZip(buf);
+  const wb = dec.decode(await getEntry(z, "xl/workbook.xml"));
+  const rels = {};
+  for (const t of dec.decode(await getEntry(z, "xl/_rels/workbook.xml.rels")).match(/<Relationship\b[^>]*>/g) || []) {
+    const a = attrs(t); rels[a.Id] = a.Target.replace(/^\//, "");
+  }
+  const sheets = (wb.match(/<sheet\b[^>]*>/g) || []).map(t => {
+    const a = attrs(t), tg = rels[a["r:id"]];
+    return { name: unesc(a.name), hidden: a.state === "hidden", part: tg.startsWith("xl/") ? tg : "xl/" + tg };
+  });
+  let ss = [];
+  if (z.entries.some(e => e.name === "xl/sharedStrings.xml")) {
+    const x = dec.decode(await getEntry(z, "xl/sharedStrings.xml"));
+    for (const m of x.matchAll(/<si>([\s\S]*?)<\/si>|<si\/>/g)) {
+      const b = (m[1] || "").replace(/<rPh\b[\s\S]*?<\/rPh>/g, "");
+      ss.push(unesc([...b.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map(t => t[1]).join("")));
+    }
+  }
+  return { z, sheets, ss };
+}
+function val(book, attr, inner) {
+  if (inner == null || inner === undefined) return null;
+  const t = (attr.match(/t="(\w+)"/) || [, "n"])[1], v = inner.match(/<v>([\s\S]*?)<\/v>/);
+  if (t === "inlineStr") return unesc([...inner.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map(x => x[1]).join(""));
+  if (!v) return null;
+  if (t === "s") return book.ss[+v[1]];
+  if (t === "str" || t === "e" || t === "b") return unesc(v[1]);
+  return parseFloat(v[1]);
+}
+function row1(book, xml) {
+  const m = xml.match(/<row r="1"[^>]*?(?:\/>|>[\s\S]*?<\/row>)/), out = {};
+  if (m) for (const c of cells(m[0])) out[col2n(c[1])] = val(book, c[3], c[5]);
+  return out;
+}
+async function findSheet(book, serial) {
+  const c = book.sheets.filter(s => !s.hidden).sort((a, b) =>
+    /^daily count/i.test(b.name) - /^daily count/i.test(a.name));
+  for (const s of c) {
+    const xml = dec.decode(await getEntry(book.z, s.part)), hdr = row1(book, xml);
+    for (const [col, v] of Object.entries(hdr)) if (typeof v === "number" && Math.floor(v) === serial) return analyze(book, s, xml, hdr, +col);
+  }
+  return null;
+}
+function analyze(book, sheet, xml, hdr, dcol) {
+  const low = {}; for (const [k, v] of Object.entries(hdr)) if (typeof v === "string") low[norm(v)] = +k;
+  const skuCol = low.SKU, balCol = low.BALANCE, siCol = low.STOCKIN;
+  if (!skuCol || !balCol || !siCol) throw new Error("Header row needs 'SKU', 'Stock In' and 'Balance'");
+  const rows = new Map(); for (const m of xml.matchAll(ROW_RE)) rows.set(+m[1], [m.index, m.index + m[0].length]);
+  const skus = new Map(), sc = n2col(skuCol);
+  for (const m of xml.matchAll(new RegExp(`<c r="${sc}(\\d+)"([^>]*?)(?:/>|>([\\s\\S]*?)</c>)`, "g"))) {
+    if (+m[1] === 1) continue;
+    const v = val(book, m[2], m[3]);
+    if (v != null && v !== "") { const k = norm(v); (skus.get(k) || skus.set(k, []).get(k)).push(+m[1]); }
+  }
+  return { book, sheet, xml, hdr, dcol, rows, skus, balCol, siCol, baseCol: siCol - 1, first: siCol + 1, last: balCol - 1 };
+}
+const rowCells = (I, r) => { const [s, e] = I.rows.get(r); return cells(I.xml.slice(s, e)); };
+function product(I, r) { const c = rowCells(I, r).find(c => col2n(c[1]) === 3); return c ? String(val(I.book, c[3], c[5]) ?? "").trim() : ""; }
+function current(I, r) { const c = rowCells(I, r).find(c => col2n(c[1]) === I.dcol); return c ? { v: val(I.book, c[3], c[5]), f: (c[5] || "").includes("<f") } : { v: null, f: false }; }
+function setCell(I, rowXml, r, value) {
+  const m = rowXml.match(/^(<row\b[^>]*?)(?:\/>|>([\s\S]*)<\/row>)$/); let inner = m[2] || "";
+  const ref = n2col(I.dcol) + r, cs = cells(inner), t = cs.find(c => col2n(c[1]) === I.dcol), sty = s => (s ? ` s="${s[1]}"` : "");
+  if (t) {
+    const nc = `<c r="${ref}"${sty(t[3].match(/s="(\d+)"/))}><v>${fmt(value)}</v></c>`;
+    inner = inner.slice(0, t.index) + nc + inner.slice(t.index + t[0].length);
+  } else {
+    let best = null, st = null;
+    for (const c of cs) { const n = col2n(c[1]); if (n >= I.first && n <= I.last && (best == null || Math.abs(n - I.dcol) < Math.abs(best - I.dcol))) { const s = c[3].match(/s="(\d+)"/); if (s) { best = n; st = s; } } }
+    const after = cs.find(c => col2n(c[1]) > I.dcol), pos = after ? after.index : inner.length;
+    inner = inner.slice(0, pos) + `<c r="${ref}"${sty(st)}><v>${fmt(value)}</v></c>` + inner.slice(pos);
+  }
+  const map = {}; for (const c of cells(inner)) map[col2n(c[1])] = c;
+  const num = k => { const c = map[k]; const v = c ? val(I.book, c[3], c[5]) : 0; return typeof v === "number" ? v : 0; };
+  const b = map[I.balCol];
+  if (b && (b[5] || "").includes("<f")) {
+    let tot = num(I.baseCol) + num(I.siCol); for (let k = I.first; k <= I.last; k++) tot -= num(k);
+    const f = b[5].match(/<f\b[\s\S]*?(?:\/>|<\/f>)/)[0];
+    inner = inner.slice(0, b.index) + `<c r="${n2col(I.balCol)}${r}"${sty(b[3].match(/s="(\d+)"/))}>${f}<v>${fmt(tot)}</v></c>` + inner.slice(b.index + b[0].length);
+  }
+  return m[1] + ">" + inner + "</row>";
+}
+function applyPlan(I, edits) { // edits: [[row, value]]
+  let out = "", last = 0;
+  for (const [r, v] of [...edits].sort((a, b) => a[0] - b[0])) {
+    const [s, e] = I.rows.get(r);
+    out += I.xml.slice(last, s) + setCell(I, I.xml.slice(s, e), r, v); last = e;
+  }
+  return out + I.xml.slice(last);
+}
+function parseEntries(t) {
+  return [...t.matchAll(/(?:SKU\s*\(\s*)?([A-Za-z0-9_.\-]+)\s*\)?\s*[=:\t]\s*(-?\d+(?:\.\d+)?)/gi)].map(m => ({ sku: m[1], qty: parseFloat(m[2]) }));
+}
+const $ = id => document.getElementById(id);
+let book = null, fileName = "", info = null, items = [];
+const msg = (t, bad) => { $("msg").textContent = t; $("msg").className = bad ? "bad" : ""; };
+$("file").onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try { msg("កំពុងបើកឯកសារ..."); fileName = f.name; book = await openBook(await f.arrayBuffer()); msg("បានបើក៖ " + f.name); }
+  catch (err) { book = null; msg("បើកមិនបាន៖ " + err.message, true); }
+};
+$("date").valueAsDate = new Date();
+async function preview() {
+  if (!book) return msg("សូមជ្រើសឯកសារ Excel ជាមុន", true);
+  const d = $("date").valueAsDate; if (!d) return msg("សូមជ្រើសថ្ងៃ", true);
+  const serial = Math.round(d.getTime() / 864e5) + 25569;
+  try { info = await findSheet(book, serial); } catch (err) { return msg(err.message, true); }
+  if (!info) return msg("រកមិនឃើញជួរថ្ងៃនេះក្នុងសន្លឹកណាមួយទេ", true);
+  const es = parseEntries($("entries").value);
+  if (!es.length) return msg("សូមវាយ SKU=ចំនួន ឧទាហរណ៍ F2055=10", true);
+  items = es.map(e => { const rows = info.skus.get(norm(e.sku)) || []; return { ...e, rows, row: rows.length === 1 ? rows[0] : null, act: "overwrite" }; });
+  msg(`សន្លឹក៖ ${info.sheet.name.trim()} | ជួរ ${n2col(info.dcol)}`); render();
+}
+function render() {
+  const tb = $("tb"); tb.innerHTML = ""; let ok = 0;
+  items.forEach((it, i) => {
+    const tr = document.createElement("tr"), td = h => { const c = document.createElement("td"); if (typeof h === "string") c.textContent = h; else c.append(h); tr.append(c); return c; };
+    td(it.sku);
+    if (!it.rows.length) { td("—"); td("រកមិនឃើញ SKU នេះ"); td(""); td(""); tr.className = "bad"; tb.append(tr); return; }
+    if (it.rows.length > 1) {
+      const s = document.createElement("select"); s.innerHTML = '<option value="">ជ្រើសជួរ...</option>' + it.rows.map(r => `<option value="${r}">ជួរ ${r}: ${product(info, r).slice(0, 30)}</option>`).join("");
+      s.value = it.row || ""; s.onchange = () => { it.row = +s.value || null; render(); }; td(s);
+    } else td("ជួរ " + it.row);
+    if (!it.row) { td("SKU ស្ទួន - សូមជ្រើស"); td(""); td(""); tr.className = "warn"; tb.append(tr); return; }
+    const cur = current(info, it.row); td(product(info, it.row).slice(0, 40));
+    if (cur.f) { td("ក្រឡាមាន formula"); td(""); td(""); tr.className = "bad"; tb.append(tr); return; }
+    const has = typeof cur.v === "number" && cur.v !== 0; it.cur = has ? cur.v : null;
+    td(has ? fmt(cur.v) : "ទទេ");
+    if (has) {
+      const s = document.createElement("select"); s.innerHTML = '<option value="overwrite">ជំនួស</option><option value="add">បូកបន្ថែម</option><option value="skip">រំលង</option>';
+      s.value = it.act; s.onchange = () => { it.act = s.value; render(); }; td(s); tr.className = "warn";
+    } else td("");
+    it.final = it.act === "skip" ? null : (it.act === "add" && it.cur != null ? it.cur + it.qty : it.qty);
+    td(it.final == null ? "រំលង" : fmt(it.final)); if (it.final != null) ok++;
+    tb.append(tr);
+  });
+  $("save").disabled = !ok; $("res").hidden = false;
+}
+async function save() {
+  const merged = new Map();
+  for (const it of items) if (it.row && it.final != null && !merged.has(it.row)) merged.set(it.row, it);
+  // same SKU/row typed twice: add them together
+  const tot = new Map();
+  for (const it of items) if (it.row && it.final != null) tot.set(it.row, (tot.get(it.row) ?? (it.cur != null && it.act === "add" ? it.cur : 0)) + (it.act === "overwrite" || it.act === "add" ? it.qty : 0));
+  const edits = [...tot.entries()];
+  try {
+    const xml = applyPlan(info, edits);
+    const blob = await writeZip(book.z, info.sheet.part, enc.encode(xml));
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+    a.download = fileName.replace(/(\.xlsx)?$/i, "_updated.xlsx"); a.click();
+    msg(`រួចរាល់! បានបំពេញ ${edits.length} ក្រឡា។ ឯកសារថ្មីឈ្មោះ ${a.download} (ឯកសារដើមមិនប៉ះពាល់)`);
+  } catch (err) { msg("មានបញ្ហា៖ " + err.message, true); }
+}
+$("go").onclick = preview; $("save").onclick = save;
+</script></body></html>
